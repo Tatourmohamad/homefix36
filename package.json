@@ -10,10 +10,10 @@
     "icons": "node scripts/generate-icons.js",
     "prestart": "node scripts/generate-icons.js --if-missing",
     "pretest": "node scripts/generate-icons.js --if-missing",
-    "check": "node --check src/server.js && node --check src/app.js && node --check src/auth.js && node --check src/logic.js && node --check src/validation.js && node --check src/store.js && node --check src/notifications.js && node --check public/app.js && node --check public/sw.js && node --check scripts/generate-icons.js",
+    "check": "node --check src/server.js && node --check src/app.js && node --check src/auth.js && node --check src/logic.js && node --check src/validation.js && node --check src/store.js && node --check src/notifications.js && node --check src/households.js && node --check public/app.js && node --check public/sw.js && node --check scripts/generate-icons.js",
     "start": "node src/server.js",
     "test": "node --test tests/*.test.js"
   },
   "type": "commonjs",
-  "version": "1.4.0"
+  "version": "1.5.0"
 }

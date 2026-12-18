@@ -4,7 +4,9 @@
  * התראות נגזרות מהנתונים (מטלות, אחריות, תקלות) עם מפתח אירוע יציב
  * למניעת כפילויות, ומתמזגות עם אירועי פעילות שנרשמו בזמן אמת
  * (חבר בית חדש/שינוי תפקיד, תקלה חדשה, טיפול שהושלם).
- * מצב קריאה והעדפות נשמרים לכל משתמש בנפרד.
+ * מרכז ההתראות מציג את הבית הפעיל בלבד (החלטה מתועדת: לא כל הבתים,
+ * כדי לא לערבב הקשרים ולא לדלוף מידע מבית אחר). כל התראה נושאת
+ * householdId. מצב קריאה אישי לכל משתמש, וההעדפות גלובליות למשתמש.
  */
 const crypto = require('crypto');
 const logic = require('./logic');
@@ -74,6 +76,7 @@ function recordActivity(db, event) {
   if (db.activityEvents.some((e) => e.eventKey === event.eventKey)) return null;
   const record = {
     id: crypto.randomUUID(),
+    householdId: event.householdId || null,
     eventKey: event.eventKey,
     kind: event.kind,
     severity: event.severity || 'low',
@@ -84,20 +87,29 @@ function recordActivity(db, event) {
     createdAt: event.createdAt || new Date().toISOString(),
   };
   db.activityEvents.push(record);
-  if (db.activityEvents.length > ACTIVITY_LIMIT) {
-    db.activityEvents = db.activityEvents.slice(-ACTIVITY_LIMIT);
+  // גיזום לכל בית בנפרד, כדי שבית פעיל לא ידחוק אירועים של בית אחר.
+  const counts = new Map();
+  for (let i = db.activityEvents.length - 1; i >= 0; i--) {
+    const key = db.activityEvents[i].householdId || '';
+    const n = (counts.get(key) || 0) + 1;
+    counts.set(key, n);
+    if (n > ACTIVITY_LIMIT) db.activityEvents.splice(i, 1);
   }
   return record;
 }
 
-function derivedNotifications(db, prefs, todayIso) {
+function derivedNotifications(db, prefs, todayIso, householdId) {
+  const inHousehold = (item) => !householdId || item.householdId === householdId;
+  const devices = (db.devices || []).filter(inHousehold);
+  const tasks = (db.tasks || []).filter(inHousehold);
+  const incidents = (db.incidents || []).filter(inHousehold);
   const out = [];
   const deviceName = (id) => {
-    const d = db.devices.find((x) => x.id === id);
+    const d = devices.find((x) => x.id === id);
     return d ? d.name : null;
   };
 
-  for (const task of db.tasks) {
+  for (const task of tasks) {
     const daysLeft = task.nextDue ? logic.daysBetween(todayIso, task.nextDue) : null;
     const usageRatio = task.triggerType === 'usage' && task.usageThreshold > 0
       ? (task.currentUsage || 0) / task.usageThreshold
@@ -110,7 +122,7 @@ function derivedNotifications(db, prefs, todayIso) {
         kind: 'task-usage', severity: 'high',
         title: `הגיע זמן טיפול: ${task.title}`,
         message: `${task.title} הגיעה לסף השימוש (${task.currentUsage}/${task.usageThreshold} ${task.usageUnit || 'שימושים'})${name ? ' · ' + name : ''}`,
-        view: 'tasks', entityId: task.id, date: todayIso,
+        view: 'tasks', entityId: task.id, householdId: task.householdId || householdId || null, date: todayIso,
       });
     } else if (daysLeft !== null && daysLeft < 0) {
       out.push({
@@ -118,7 +130,7 @@ function derivedNotifications(db, prefs, todayIso) {
         kind: 'task-overdue', severity: 'high',
         title: `מטלה באיחור: ${task.title}`,
         message: `${task.title} באיחור של ${Math.abs(daysLeft)} ימים${name ? ' · ' + name : ''}`,
-        view: 'tasks', entityId: task.id, date: task.nextDue,
+        view: 'tasks', entityId: task.id, householdId: task.householdId || householdId || null, date: task.nextDue,
       });
     } else if (usageRatio !== null && usageRatio >= 0.85) {
       out.push({
@@ -126,7 +138,7 @@ function derivedNotifications(db, prefs, todayIso) {
         kind: 'task-usage-soon', severity: 'medium',
         title: `מתקרב לטיפול: ${task.title}`,
         message: `${task.title}: ${task.currentUsage}/${task.usageThreshold} ${task.usageUnit || 'שימושים'}${name ? ' · ' + name : ''}`,
-        view: 'tasks', entityId: task.id, date: todayIso,
+        view: 'tasks', entityId: task.id, householdId: task.householdId || householdId || null, date: todayIso,
       });
     } else if (daysLeft !== null && daysLeft <= prefs.taskWindowDays) {
       out.push({
@@ -136,12 +148,12 @@ function derivedNotifications(db, prefs, todayIso) {
         message: daysLeft === 0
           ? `${task.title} מתוכננת להיום${name ? ' · ' + name : ''}`
           : `${task.title} בעוד ${daysLeft} ימים (${task.nextDue})${name ? ' · ' + name : ''}`,
-        view: 'tasks', entityId: task.id, date: task.nextDue,
+        view: 'tasks', entityId: task.id, householdId: task.householdId || householdId || null, date: task.nextDue,
       });
     }
   }
 
-  for (const device of db.devices) {
+  for (const device of devices) {
     if (!device.warrantyEnd) continue;
     const daysLeft = logic.daysBetween(todayIso, device.warrantyEnd);
     if (daysLeft < 0) {
@@ -150,7 +162,7 @@ function derivedNotifications(db, prefs, todayIso) {
         kind: 'warranty-expired', severity: 'medium',
         title: `האחריות של ${device.name} פגה`,
         message: `האחריות של ${device.name} הסתיימה ב־${device.warrantyEnd}`,
-        view: 'devices', entityId: device.id, date: device.warrantyEnd,
+        view: 'devices', entityId: device.id, householdId: device.householdId || householdId || null, date: device.warrantyEnd,
       });
     } else if (daysLeft <= prefs.warrantyWindowDays) {
       out.push({
@@ -158,12 +170,12 @@ function derivedNotifications(db, prefs, todayIso) {
         kind: 'warranty-expiring', severity: daysLeft <= 7 ? 'high' : 'medium',
         title: `האחריות של ${device.name} עומדת לפוג`,
         message: `האחריות של ${device.name} מסתיימת בעוד ${daysLeft} ימים (${device.warrantyEnd})`,
-        view: 'devices', entityId: device.id, date: device.warrantyEnd,
+        view: 'devices', entityId: device.id, householdId: device.householdId || householdId || null, date: device.warrantyEnd,
       });
     }
   }
 
-  for (const inc of db.incidents) {
+  for (const inc of incidents) {
     if (inc.status === 'טופל') continue;
     const openDays = logic.daysBetween(inc.date, todayIso);
     if (openDays >= STALE_INCIDENT_DAYS) {
@@ -172,7 +184,7 @@ function derivedNotifications(db, prefs, todayIso) {
         kind: 'incident-stale', severity: 'high',
         title: `תקלה פתוחה זמן רב: ${inc.title}`,
         message: `התקלה "${inc.title}" במצב ${inc.status} כבר ${openDays} ימים`,
-        view: 'incidents', entityId: inc.id, date: inc.date,
+        view: 'incidents', entityId: inc.id, householdId: inc.householdId || householdId || null, date: inc.date,
       });
     }
   }
@@ -186,14 +198,18 @@ function derivedNotifications(db, prefs, todayIso) {
  */
 function listNotifications(db, user, todayIso, options = {}) {
   const prefs = preferencesFor(db, user.id);
+  const householdId = options.householdId || null;
   if (!prefs.enabled && !options.includeDisabled) {
-    return { notifications: [], unreadCount: 0, preferences: prefs };
+    return { notifications: [], unreadCount: 0, preferences: prefs, householdId };
   }
   const readKeys = new Set(
     (db.notificationReads || []).filter((r) => r.userId === user.id).map((r) => r.eventKey)
   );
-  const activity = (db.activityEvents || []).slice(-50).map((e) => ({
+  const activity = (db.activityEvents || [])
+    .filter((e) => !householdId || e.householdId === householdId)
+    .slice(-50).map((e) => ({
     id: e.eventKey,
+    householdId: e.householdId || null,
     kind: e.kind,
     severity: e.severity || 'low',
     title: e.title,
@@ -205,7 +221,7 @@ function listNotifications(db, user, todayIso, options = {}) {
   }));
   const seen = new Set();
   const merged = [];
-  for (const n of [...derivedNotifications(db, prefs, todayIso), ...activity]) {
+  for (const n of [...derivedNotifications(db, prefs, todayIso, householdId), ...activity]) {
     if (seen.has(n.id)) continue;
     seen.add(n.id);
     merged.push({ ...n, read: readKeys.has(n.id) });
@@ -221,6 +237,7 @@ function listNotifications(db, user, todayIso, options = {}) {
     notifications: merged,
     unreadCount: merged.filter((n) => !n.read).length,
     preferences: prefs,
+    householdId,
   };
 }
 
@@ -236,8 +253,8 @@ function markRead(db, userId, eventKey) {
   }
 }
 
-function markAllRead(db, user, todayIso) {
-  const { notifications } = listNotifications(db, user, todayIso, { includeDisabled: true });
+function markAllRead(db, user, todayIso, householdId) {
+  const { notifications } = listNotifications(db, user, todayIso, { includeDisabled: true, householdId });
   for (const n of notifications) markRead(db, user.id, n.id);
   return notifications.length;
 }

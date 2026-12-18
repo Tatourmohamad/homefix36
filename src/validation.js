@@ -86,7 +86,7 @@ function validateTask(input = {}, deviceIds = []) {
     errors.push({ field: 'currentUsage', message: 'מונה השימוש לא יכול להיות שלילי' });
   }
   const deviceId = cleanString(input.deviceId, 100) || null;
-  if (deviceId && deviceIds.length && !deviceIds.includes(deviceId)) {
+  if (deviceId && !deviceIds.includes(deviceId)) {
     errors.push({ field: 'deviceId', message: 'המכשיר שנבחר לא קיים במערכת' });
   }
   const value = {
@@ -116,7 +116,7 @@ function validateIncident(input = {}, deviceIds = []) {
     errors.push({ field: 'cost', message: 'עלות התיקון לא יכולה להיות שלילית' });
   }
   const deviceId = cleanString(input.deviceId, 100) || null;
-  if (deviceId && deviceIds.length && !deviceIds.includes(deviceId)) {
+  if (deviceId && !deviceIds.includes(deviceId)) {
     errors.push({ field: 'deviceId', message: 'המכשיר שנבחר לא קיים במערכת' });
   }
   const phone = cleanString(input.technicianPhone, 30);

@@ -2,11 +2,14 @@
 /**
  * HomeFix – משתמשים, סיסמאות, sessions והרשאות.
  *
- * מודל הרשאות:
- *   owner  (בעלים) – הכול, כולל ניהול חברי בית/הזמנות ותפקידים ואיפוס נתונים.
+ * מודל הרשאות (לכל בית בנפרד, ראו households.js): התפקיד הוא של
+ * החברות בבית הפעיל, לא תכונה גלובלית של המשתמש.
+ *   owner  (בעלים) – הכול בבית הזה, כולל ניהול חברים/הזמנות ואיפוס.
  *   tenant (דייר)  – קריאה + יצירה/עריכה/מחיקה של מכשירים, מטלות, תקלות
  *                    ומדריכים, סימון מטלות כבוצעו וייצוא דוחות.
  *   viewer (צופה)  – קריאה בלבד.
+ * עמודת users.role נשארת לתאימות (מראה של תפקיד בבית כלשהו); מקור
+ * האמת להרשאות הוא טבלת memberships.
  *
  * סיסמאות נשמרות כ־hash בלבד: scrypt עם salt ייחודי לכל משתמש.
  * Session token אקראי נשלח ללקוח ב־cookie, ובשרת נשמר רק ה־hash שלו
@@ -79,47 +82,62 @@ function verifyPassword(password, user) {
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
-function publicUser(user) {
+/**
+ * צורת המשתמש בתגובות API: { id, name, email } ועוד role/roleLabel של
+ * הבית הפעיל (כשידוע). בלי בית פעיל role הוא המראה הישן ב-users.role.
+ */
+function publicUser(user, role) {
   if (!user) return null;
+  const effectiveRole = role || user.role;
   return {
     id: user.id,
     name: user.name,
     email: user.email,
-    role: user.role,
-    roleLabel: ROLE_LABELS[user.role] || user.role,
+    role: effectiveRole,
+    roleLabel: ROLE_LABELS[effectiveRole] || effectiveRole,
   };
 }
 
-function hasRole(user, minRole) {
-  return !!user && ROLE_RANK[user.role] >= ROLE_RANK[minRole];
+/** בודק תפקיד (מחרוזת תפקיד בבית הפעיל, או אובייקט משתמש ישן). */
+function hasRole(roleOrUser, minRole) {
+  const role = typeof roleOrUser === 'string' ? roleOrUser : roleOrUser && roleOrUser.role;
+  return !!role && ROLE_RANK[role] >= ROLE_RANK[minRole];
 }
 
 /**
- * קובע תפקיד לנרשם חדש:
- * - המשתמש הראשון במערכת הופך ל־owner.
- * - מי שהוזמן מראש כחבר בית מקבל את התפקיד שהוזמן לו.
- * - כל נרשם אחר מקבל viewer, וה־owner יכול לשדרג אותו.
+ * תפקיד ראשוני לנרשם חדש (לתאימות/תיעוד; החברויות עצמן נוצרות
+ * ב-households.js): מי שהוזמן מראש מקבל את התפקיד שהוזמן לו בבית
+ * הראשון שהוזמן אליו; כל נרשם אחר הופך ל-owner של בית חדש משלו –
+ * לעולם לא צופה בבית של מישהו אחר.
  */
 function roleForRegistration(db, email) {
-  if (!db.users || db.users.length === 0) return 'owner';
   const member = (db.members || []).find((m) => normalizeEmail(m.email) === email);
   if (member) return MEMBER_ROLE_TO_ROLE[member.role] || 'viewer';
-  return 'viewer';
+  return 'owner';
 }
 
-/** מסנכרן רשומת חבר בית למשתמש רשום (יוצר/מעדכן, מסמן כפעיל). */
-function syncMemberForUser(db, user) {
+/**
+ * מסנכרן שורת חבר בית למשתמש רשום בתוך בית מסוים (יוצר/מעדכן, פעיל).
+ * בלי householdId – התנהגות ישנה על שורה קיימת לפי אימייל.
+ */
+function syncMemberForUser(db, user, householdId, role) {
   db.members = db.members || [];
-  const memberRole = ROLE_TO_MEMBER_ROLE[user.role] || 'צופה';
-  const existing = db.members.find((m) => normalizeEmail(m.email) === user.email);
+  const memberRole = ROLE_TO_MEMBER_ROLE[role || user.role] || 'צופה';
+  const existing = db.members.find(
+    (m) => normalizeEmail(m.email) === user.email && (!householdId || m.householdId === householdId)
+  );
   if (existing) {
     existing.name = user.name;
     existing.role = memberRole;
     existing.status = 'פעיל';
+    existing.userId = user.id;
+    if (householdId) existing.householdId = householdId;
     return existing;
   }
   const member = {
     id: 'mem-' + crypto.randomUUID(),
+    householdId: householdId || null,
+    userId: user.id,
     name: user.name,
     email: user.email,
     role: memberRole,
@@ -129,25 +147,56 @@ function syncMemberForUser(db, user) {
   return member;
 }
 
-/** מסנכרן משתמש רשום לפי רשומת חבר בית שה־owner ערך (שדרוג/הורדת תפקיד). */
+/**
+ * מסנכרן חברות של משתמש רשום לפי שורת חבר בית שה-owner ערך, בבית של
+ * השורה בלבד. לא משנה שם/תפקיד גלובלי של המשתמש בבתים אחרים.
+ */
 function syncUserForMember(db, member) {
-  const user = (db.users || []).find((u) => u.email === normalizeEmail(member.email));
+  const user = (db.users || []).find(
+    (u) => u.id === member.userId || u.email === normalizeEmail(member.email)
+  );
   if (!user) return null;
-  user.role = MEMBER_ROLE_TO_ROLE[member.role] || 'viewer';
-  user.name = member.name;
-  member.status = 'פעיל';
+  const role = MEMBER_ROLE_TO_ROLE[member.role] || 'viewer';
+  if (member.householdId && Array.isArray(db.memberships)) {
+    const m = db.memberships.find(
+      (x) => x.userId === user.id && x.householdId === member.householdId
+    );
+    if (m) m.role = role;
+    else db.memberships.push({ userId: user.id, householdId: member.householdId, role, createdAt: new Date().toISOString() });
+    member.userId = user.id;
+    member.status = 'פעיל';
+    // מראה תאימות: התפקיד הגבוה ביותר מבין בתי המשתמש.
+    const roles = db.memberships.filter((x) => x.userId === user.id).map((x) => x.role);
+    user.role = roles.sort((a, b) => ROLE_RANK[b] - ROLE_RANK[a])[0] || role;
+  } else {
+    user.role = role;
+    member.status = 'פעיל';
+  }
   return user;
 }
 
-function countOwners(db) {
+function countOwners(db, householdId) {
+  if (householdId && Array.isArray(db.memberships)) {
+    return db.memberships.filter((m) => m.householdId === householdId && m.role === 'owner').length;
+  }
   return (db.users || []).filter((u) => u.role === 'owner').length;
 }
 
-/** האם שינוי/מחיקת חבר הבית יסיר את ה־owner האחרון במערכת? */
+/** האם שינוי/מחיקת חבר בית יסיר את ה-owner האחרון של אותו בית? */
 function wouldRemoveLastOwner(db, member, newMemberRole) {
-  const user = (db.users || []).find((u) => u.email === normalizeEmail(member.email));
-  if (!user || user.role !== 'owner') return false;
+  const user = (db.users || []).find(
+    (u) => u.id === member.userId || u.email === normalizeEmail(member.email)
+  );
+  if (!user) return false;
   const keepsOwner = newMemberRole && MEMBER_ROLE_TO_ROLE[newMemberRole] === 'owner';
+  if (member.householdId && Array.isArray(db.memberships)) {
+    const m = db.memberships.find(
+      (x) => x.userId === user.id && x.householdId === member.householdId
+    );
+    if (!m || m.role !== 'owner') return false;
+    return !keepsOwner && countOwners(db, member.householdId) <= 1;
+  }
+  if (user.role !== 'owner') return false;
   return !keepsOwner && countOwners(db) <= 1;
 }
 
@@ -241,7 +290,8 @@ function destroySession(db, req) {
 
 /**
  * מיגרציה חלקה: מוסיף users/sessions למסד קיים בלי לגעת בנתונים אחרים.
- * אם אין עדיין משתמשים, מוסיף את חשבון ההדגמה כ־owner כדי שלא ננעלים בחוץ.
+ * אם אין עדיין משתמשים, מוסיף את חשבון ההדגמה (owner בבית ההדגמה
+ * בלבד) כדי שלא ננעלים בחוץ.
  * מחזיר true אם בוצע שינוי שצריך לשמור.
  */
 function ensureAuthCollections(db) {
@@ -259,7 +309,8 @@ function ensureAuthCollections(db) {
   const demoDisabled = /^(0|off|false|no)$/i.test(process.env.HOMEFIX_DEMO_ACCOUNT || '');
   if (db.users.length === 0 && !demoDisabled) {
     db.users.push({ ...DEMO_USER });
-    syncMemberForUser(db, db.users[0]);
+    // שורת החבר והחברות בבית ההדגמה נוצרות ב-households.js
+    // (ensureHouseholdStructure), כי התפקיד שייך לבית, לא למשתמש.
     changed = true;
   }
   return changed;

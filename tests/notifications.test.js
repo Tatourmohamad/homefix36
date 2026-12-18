@@ -106,7 +106,12 @@ test('API: רשימת התראות מה-seed, סימון נקרא אישי לכ�
     new Set(list.json.notifications.map((n) => n.id)).size,
     list.json.notifications.length, 'אין כפילויות ברשימה');
 
-  // משתמש שני (viewer) רואה אותן התראות כלא-נקראו גם אחרי שהבעלים סימן
+  // משתמש שני (viewer מוזמן לבית ההדגמה) רואה אותן התראות כלא-נקראו
+  // גם אחרי שהבעלים סימן. בלי הזמנה הוא היה מקבל בית משלו בלי ההתראות האלה.
+  const invite = await req('POST', '/api/members', {
+    name: 'צופה', email: 'viewer-notif@example.com', role: 'צופה',
+  }, ownerCookie);
+  assert.equal(invite.status, 201);
   const reg = await req('POST', '/api/auth/register', {
     name: 'צופה', email: 'viewer-notif@example.com', password: 'password123',
   });
@@ -203,11 +208,11 @@ test('API: אירועי פעילות – תקלה חדשה, טיפול שהוש�
   assert.ok(list.json.notifications.some((n) => n.title === 'שינוי תפקיד חבר בית'));
 });
 
-test('סכמה: מיגרציה 3 יוצרת טבלאות התראות ומצב קריאה נשמר במסד', async () => {
-  assert.equal(store.schemaVersion(), 3);
+test('סכמה: מיגרציה 4 יוצרת טבלאות בתים והתראות ומצב קריאה נשמר במסד', async () => {
+  assert.equal(store.schemaVersion(), 4);
   const tables = store.sqlite.prepare(
     "SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-  for (const t of ['activity_events', 'notification_preferences', 'notification_reads']) {
+  for (const t of ['households', 'memberships', 'activity_events', 'notification_preferences', 'notification_reads']) {
     assert.ok(tables.includes(t), `טבלה ${t} קיימת`);
   }
   const reads = store.sqlite.prepare('SELECT COUNT(*) AS n FROM notification_reads').get();

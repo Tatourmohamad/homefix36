@@ -6,7 +6,7 @@
  *    כשאין רשת מוחזרת שגיאת JSON ברורה בעברית.
  *  - ניווט (פתיחת האפליקציה): network-first, עם fallback לעמוד offline.
  */
-const CACHE_NAME = 'homefix-v3';
+const CACHE_NAME = 'homefix-v4';
 const PRECACHE_URLS = [
   '/',
   '/index.html',

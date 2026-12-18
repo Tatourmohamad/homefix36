@@ -3,6 +3,8 @@
 
 const state = {
   user: null,
+  households: [],
+  activeHouseholdId: null,
   view: 'dashboard',
   dashboard: null,
   devices: [],
@@ -39,9 +41,12 @@ function deviceName(id) {
 }
 
 async function api(path, options = {}) {
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  // כל בקשה ביתית נושאת את הבית הפעיל; השרת מאמת חברות בכל בקשה.
+  if (state.activeHouseholdId) headers['X-HomeFix-Household-Id'] = state.activeHouseholdId;
   const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
     ...options,
+    headers,
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
@@ -80,21 +85,29 @@ function ownerOnly(html) {
   return isOwner() ? html : '';
 }
 
+function activeHousehold() {
+  return state.households.find((h) => h.id === state.activeHouseholdId) || null;
+}
+
+function exportUrl(path) {
+  return state.activeHouseholdId
+    ? `${path}?householdId=${encodeURIComponent(state.activeHouseholdId)}`
+    : path;
+}
+
+/** טוען את מצב הבית הפעיל בלבד מ-/api/state ומרענן תפקיד/בורר בית. */
 async function loadAll() {
-  const [dashboard, devices, tasks, incidents, guides, members] = await Promise.all([
-    api('/api/dashboard'),
-    api('/api/devices'),
-    api('/api/tasks'),
-    api('/api/incidents'),
-    api('/api/guides'),
-    api('/api/members'),
-  ]);
-  state.dashboard = dashboard;
-  state.devices = devices.devices;
-  state.tasks = tasks.tasks;
-  state.incidents = incidents.incidents;
-  state.guides = guides.guides;
-  state.members = members.members;
+  const data = await api('/api/state');
+  if (data.user) state.user = data.user;
+  if (Array.isArray(data.households)) state.households = data.households;
+  if (data.activeHouseholdId) state.activeHouseholdId = data.activeHouseholdId;
+  state.dashboard = data.dashboard;
+  state.devices = data.devices || [];
+  state.tasks = data.tasks || [];
+  state.incidents = data.incidents || [];
+  state.guides = data.guides || [];
+  state.members = data.members || [];
+  updateChrome();
 }
 
 /* ---------- תגיות סטטוס ---------- */
@@ -139,7 +152,10 @@ function renderDashboard() {
          .join('')}</table></div>`
     : '<p class="empty">אין מטלות תחזוקה.</p>';
 
+  const household = activeHousehold();
   return `
+  ${household ? `<section class="panel"><h2>הבית הפעיל: ${esc(household.name)}</h2>
+    <p class="empty">כל הנתונים במסך זה שייכים לבית זה בלבד. אפשר לעבור בית מהבורר בכותרת או ליצור בית נוסף.</p></section>` : ''}
   <section class="cards">
     <div class="card">
       <div class="label">ציון בריאות הבית</div>
@@ -336,11 +352,12 @@ function renderMembers() {
          .join('')}</table></div>`
     : '<p class="empty">אין חברי בית עדיין.</p>';
 
+  const household = activeHousehold();
   return `
   <section class="panel">
-    <div class="panel-head"><h2>שיתוף הבית עם דיירים נוספים</h2>
+    <div class="panel-head"><h2>שיתוף הבית עם דיירים נוספים${household ? ' – ' + esc(household.name) : ''}</h2>
       ${ownerOnly('<button class="btn btn-primary" data-action="add-member">+ הזמנת חבר בית</button>')}</div>
-    <p class="empty">הבעלים מזמין חבר בית לפי אימייל וקובע את תפקידו: בעלים – הכול, דייר – צפייה ועריכה, צופה – צפייה בלבד. כשמוזמן נרשם עם אותו אימייל, הוא מקבל אוטומטית את התפקיד שהוזמן. שינוי תפקיד כאן מעדכן מיד גם משתמש שכבר רשום.</p>
+    <p class="empty">ההזמנה היא לבית הנוכחי בלבד${household ? ' ("' + esc(household.name) + '")' : ''}. הבעלים מזמין חבר בית לפי אימייל וקובע את תפקידו בבית זה: בעלים – הכול, דייר – צפייה ועריכה, צופה – צפייה בלבד. משתמש קיים מצטרף מיד; מוזמן חדש מקבל את התפקיד כשירשם עם אותו אימייל. התפקיד בבית אחד לא משפיע על בתים אחרים.</p>
     ${rows}
   </section>
   <section class="panel">
@@ -348,8 +365,8 @@ function renderMembers() {
     <p class="empty">שימושי בעת מכירת דירה או השכרתה – הדוח כולל מכשירים, היסטוריית טיפולים, תקלות ועלויות.</p>
     ${canWrite()
       ? `<div class="item-actions">
-      <a class="btn btn-primary" href="/api/export/report.csv">הורדת דוח CSV</a>
-      <a class="btn" href="/api/export/report.html" target="_blank" rel="noopener">דוח להדפסה / PDF</a>
+      <a class="btn btn-primary" href="${exportUrl('/api/export/report.csv')}">הורדת דוח CSV</a>
+      <a class="btn" href="${exportUrl('/api/export/report.html')}" target="_blank" rel="noopener">דוח להדפסה / PDF</a>
     </div>`
       : '<p class="empty">ייצוא דוחות זמין לדיירים ולבעלים בלבד.</p>'}
   </section>`;
@@ -465,6 +482,13 @@ const FORMS = {
       { name: 'tips', label: 'פתרון תקלות נפוצות', type: 'textarea' },
     ],
   },
+  household: {
+    title: 'בית חדש',
+    collection: 'households',
+    fields: [
+      { name: 'name', label: 'שם הבית *', type: 'text', required: true },
+    ],
+  },
   member: {
     title: 'חבר בית',
     collection: 'members',
@@ -482,7 +506,8 @@ let modalContext = null;
 function openForm(kind, item) {
   const form = FORMS[kind];
   modalContext = { kind, id: item ? item.id : null };
-  document.getElementById('modal-title').textContent = (item ? 'עריכת ' : 'הוספת ') + form.title;
+  document.getElementById('modal-title').textContent =
+    kind === 'household' && !item ? 'יצירת בית חדש' : (item ? 'עריכת ' : 'הוספת ') + form.title;
   document.getElementById('modal-error').classList.add('hidden');
   document.getElementById('modal-fields').innerHTML = form.fields
     .map((field) => {
@@ -527,6 +552,18 @@ async function submitForm(event) {
     payload[field.name] = value;
   }
   try {
+    if (modalContext.kind === 'household') {
+      const data = await api('/api/households', { method: 'POST', body: { name: payload.name } });
+      if (data.user) state.user = data.user;
+      if (Array.isArray(data.households)) state.households = data.households;
+      state.activeHouseholdId = data.activeHouseholdId;
+      toast(`הבית "${data.household.name}" נוצר ואתה הבעלים שלו`);
+      closeForm();
+      await loadAll();
+      render();
+      await refreshNotifications();
+      return;
+    }
     if (modalContext.id) {
       await api(`/api/${form.collection}/${modalContext.id}`, { method: 'PUT', body: payload });
       toast('הפריט עודכן בהצלחה');
@@ -916,11 +953,55 @@ function updateChrome() {
   document.getElementById('main-nav').classList.toggle('hidden', !user);
   document.querySelectorAll('.export-link').forEach((link) => {
     link.classList.toggle('hidden', !canWrite());
+    const base = link.getAttribute('href').split('?')[0];
+    link.setAttribute('href', exportUrl(base));
   });
+  // בורר בית: שם הבית הפעיל תמיד מוצג, בורר כשיש יותר מבית אחד,
+  // וכפתור יצירת בית נוסף תמיד זמין למשתמש מחובר.
+  const switcher = document.getElementById('household-switcher');
+  if (switcher) {
+    const household = activeHousehold();
+    switcher.classList.toggle('hidden', !user);
+    document.getElementById('household-name').textContent =
+      household ? `⌂ ${household.name}` : '';
+    const select = document.getElementById('household-select');
+    select.innerHTML = state.households
+      .map((h) => `<option value="${esc(h.id)}" ${h.id === state.activeHouseholdId ? 'selected' : ''}>${esc(h.name)}</option>`)
+      .join('');
+    select.classList.toggle('hidden', state.households.length <= 1);
+    const notifHousehold = document.getElementById('notifications-household');
+    if (notifHousehold) {
+      notifHousehold.textContent = household ? `התראות של הבית הפעיל: ${household.name}` : '';
+    }
+  }
+}
+
+function initHouseholds() {
+  const select = document.getElementById('household-select');
+  const createBtn = document.getElementById('household-create-btn');
+  if (select) {
+    select.addEventListener('change', async () => {
+      state.activeHouseholdId = select.value;
+      try {
+        await loadAll();
+        render();
+        await refreshNotifications({ skipSystem: true });
+        const household = activeHousehold();
+        toast(household ? `עברת לבית "${household.name}"` : 'הבית הוחלף');
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+  }
+  if (createBtn) {
+    createBtn.addEventListener('click', () => openForm('household', null));
+  }
 }
 
 function showAuthScreen() {
   state.user = null;
+  state.households = [];
+  state.activeHouseholdId = null;
   state.notifications = [];
   state.unreadNotifications = 0;
   stopNotificationPolling();
@@ -930,8 +1011,12 @@ function showAuthScreen() {
   document.getElementById('app').innerHTML = '';
 }
 
-async function enterApp(user) {
-  state.user = user;
+async function enterApp(authData) {
+  // authData הוא תגובת auth/state: { user, households, activeHouseholdId }
+  const data = authData && authData.user ? authData : { user: authData };
+  state.user = data.user;
+  if (Array.isArray(data.households)) state.households = data.households;
+  if (data.activeHouseholdId) state.activeHouseholdId = data.activeHouseholdId;
   document.getElementById('auth-screen').classList.add('hidden');
   updateChrome();
   await loadAll();
@@ -989,7 +1074,7 @@ document.getElementById('auth-form').addEventListener('submit', async (event) =>
       data = await api('/api/auth/login', { method: 'POST', body: { email, password } });
       toast(`שלום, ${data.user.name}`);
     }
-    await enterApp(data.user);
+    await enterApp(data);
   } catch (err) {
     errorEl.textContent = err.message;
     errorEl.classList.remove('hidden');
@@ -1012,7 +1097,7 @@ document.getElementById('logout-btn').addEventListener('click', async () => {
 async function initApp() {
   try {
     const data = await api('/api/auth/me');
-    await enterApp(data.user);
+    await enterApp(data);
   } catch (err) {
     if (err.status === 401) {
       showAuthScreen();
@@ -1074,6 +1159,7 @@ function initServerSettings() {
 }
 
 initNotifications();
+initHouseholds();
 initServerSettings();
 
 initApp();

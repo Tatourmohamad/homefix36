@@ -2,6 +2,13 @@
 /**
  * HomeFix – שרת HTTP ו־REST API (Node.js מובנה בלבד, ללא תלויות חיצוניות).
  * מגיש את ה־Frontend הסטטי מתיקיית public/ ומטפל בקריאות /api/*.
+ *
+ * חוזה בתים (1.5.0): תגובות auth ו-/api/state כוללות user
+ * {id,name,email}, households [{id,name,role}] ו-activeHouseholdId.
+ * כל בקשה ביתית נושאת כותרת X-HomeFix-Household-Id (או ?householdId=
+ * ב-GET, לייצוא דרך קישור); השרת מאמת חברות בכל בקשה. בלי כותרת
+ * משתמשים בבית ברירת המחדל של המשתמש (אחרון פעיל, אחרת ראשון).
+ * גישה לבית שאינך חבר בו מחזירה 404 גנרי, בלי דליפת מידע (גם לא שם).
  */
 const http = require('http');
 const fs = require('fs');
@@ -11,6 +18,7 @@ const logic = require('./logic');
 const validation = require('./validation');
 const auth = require('./auth');
 const notifications = require('./notifications');
+const households = require('./households');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -23,10 +31,12 @@ const MIME = {
   '.webmanifest': 'application/manifest+json; charset=utf-8',
 };
 
+/* ולידציה עם מכשירי הבית הפעיל בלבד: אי אפשר לקשר מטלה/תקלה
+   למכשיר של בית אחר. */
 const COLLECTION_CONFIG = {
   devices: { validate: (input) => validation.validateDevice(input) },
-  tasks: { validate: (input, store) => validation.validateTask(input, store.list('devices').map((d) => d.id)) },
-  incidents: { validate: (input, store) => validation.validateIncident(input, store.list('devices').map((d) => d.id)) },
+  tasks: { validate: (input, deviceIds) => validation.validateTask(input, deviceIds) },
+  incidents: { validate: (input, deviceIds) => validation.validateIncident(input, deviceIds) },
   guides: { validate: (input) => validation.validateGuide(input) },
   members: { validate: (input) => validation.validateMember(input) },
 };
@@ -71,7 +81,7 @@ function applyCors(req, res, options) {
   res.setHeader('Access-Control-Allow-Origin', origin);
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-HomeFix-Household-Id');
   res.setHeader('Access-Control-Max-Age', '86400');
   return true;
 }
@@ -143,11 +153,21 @@ function csvCell(v) {
   return /[",\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
 }
 
-function buildCsvReport(store) {
-  const db = store.db;
+function scopedDb(store, householdId) {
+  return householdId ? households.scopedView(store.db, householdId) : store.db;
+}
+
+function householdName(store, householdId) {
+  const h = householdId && households.householdById(store.db, householdId);
+  return h ? h.name : '';
+}
+
+function buildCsvReport(store, householdId) {
+  const db = scopedDb(store, householdId);
   const deviceName = (id) => (db.devices.find((d) => d.id === id) || {}).name || '';
   const lines = [];
   lines.push('דוח היסטוריית טיפולים ותיקונים – HomeFix');
+  if (householdName(store, householdId)) lines.push('בית,' + csvCell(householdName(store, householdId)));
   lines.push('תאריך הפקה,' + today());
   lines.push('');
   lines.push('מכשירים');
@@ -182,8 +202,8 @@ function buildCsvReport(store) {
   return '\uFEFF' + lines.join('\r\n');
 }
 
-function buildHtmlReport(store) {
-  const db = store.db;
+function buildHtmlReport(store, householdId) {
+  const db = scopedDb(store, householdId);
   const t = today();
   const health = logic.healthScore(db, t);
   const costs = logic.costSummary(db);
@@ -204,7 +224,7 @@ th{background:#eef4f5}
 </style></head>
 <body>
 <h1>דוח היסטוריית טיפולים ותיקונים – HomeFix</h1>
-<p class="meta">הופק בתאריך ${t} · ציון בריאות הבית: ${health.score}/100 (${health.label}) · סך עלויות תיקונים: ₪${costs.totalRepairCost}</p>
+<p class="meta">${householdName(store, householdId) ? 'בית: ' + escapeHtml(householdName(store, householdId)) + ' · ' : ''}הופק בתאריך ${t} · ציון בריאות הבית: ${health.score}/100 (${health.label}) · סך עלויות תיקונים: ₪${costs.totalRepairCost}</p>
 <button onclick="window.print()">הדפסה / שמירה כ־PDF</button>
 <h2>מכשירים</h2>
 <table><tr><th>שם</th><th>סוג</th><th>דגם</th><th>מיקום</th><th>רכישה</th><th>סיום אחריות</th></tr>
@@ -221,8 +241,8 @@ ${db.incidents.map((i) => `<tr><td>${escapeHtml(i.date)}</td><td>${escapeHtml(i.
 </body></html>`;
 }
 
-function dashboard(store) {
-  const db = store.db;
+function dashboard(store, householdId) {
+  const db = scopedDb(store, householdId);
   const t = today();
   const health = logic.healthScore(db, t);
   const reminders = logic.buildReminders(db, t);
@@ -257,7 +277,63 @@ function enrich(collection, item, t) {
 }
 
 
-async function handleAuth(req, res, store, parts, options) {
+/** תגובת auth/state לפי החוזה: user + households + activeHouseholdId. */
+function authPayload(db, user, activeHouseholdId) {
+  const role = activeHouseholdId
+    ? households.roleInHousehold(db, user.id, activeHouseholdId)
+    : null;
+  return {
+    user: auth.publicUser(user, role || user.role),
+    households: households.householdsForUser(db, user.id),
+    activeHouseholdId: activeHouseholdId || null,
+  };
+}
+
+/** מזהה הבית המבוקש: כותרת, או ?householdId= ב-GET (ייצוא דרך קישור). */
+function requestedHouseholdId(req, url) {
+  const header = req.headers[households.HOUSEHOLD_HEADER];
+  if (typeof header === 'string' && header.trim()) return header.trim();
+  if (req.method === 'GET' && url) {
+    const query = url.searchParams.get('householdId');
+    if (query) return query;
+  }
+  return null;
+}
+
+/**
+ * פותר את הבית הפעיל לבקשה ומאמת חברות. מממש הזמנות ממתינות, יוצר
+ * בית אישי אם למשתמש אין אף בית, וזוכר את הבית הפעיל האחרון.
+ * בית מבוקש שהמשתמש אינו חבר בו -> { error: 404 } גנרי, בלי שם הבית.
+ */
+function resolveHouseholdContext(store, req, url, user, options = {}) {
+  const requested = options.ignoreRequested ? null : requestedHouseholdId(req, url);
+  return store.transaction(() => {
+    const db = store.db;
+    households.acceptInvitations(db, user);
+    let activeHouseholdId;
+    if (requested) {
+      if (!households.membership(db, user.id, requested)) {
+        return { error: { status: 404, message: 'הבית לא נמצא' } };
+      }
+      activeHouseholdId = requested;
+    } else {
+      households.ensureUserHousehold(db, user);
+      activeHouseholdId = households.defaultHouseholdId(db, user);
+    }
+    if (user.activeHouseholdId !== activeHouseholdId) {
+      user.activeHouseholdId = activeHouseholdId;
+    }
+    const role = households.roleInHousehold(db, user.id, activeHouseholdId);
+    if (role && user.role !== role) user.role = role; // מראה תאימות
+    return {
+      householdId: activeHouseholdId,
+      role,
+      household: households.householdById(db, activeHouseholdId),
+    };
+  });
+}
+
+async function handleAuth(req, res, store, parts, options, url) {
   const db = store.db;
   const secure = isSecureRequest(req, options);
   const action = parts[2];
@@ -284,21 +360,32 @@ async function handleAuth(req, res, store, parts, options) {
       name,
       email,
       role: auth.roleForRegistration(db, email),
+      activeHouseholdId: null,
       ...auth.hashPassword(password),
       createdAt: new Date().toISOString(),
     };
-    const token = store.transaction(() => {
+    const { token, activeHouseholdId } = store.transaction(() => {
       db.users.push(user);
-      auth.syncMemberForUser(db, user);
-      notifications.recordActivity(db, {
-        eventKey: `member-joined:${user.id}`, kind: 'member', severity: 'low',
-        title: 'חבר בית חדש הצטרף',
-        message: `${user.name} נרשם למערכת בתפקיד ${auth.publicUser(user).roleLabel}`,
-        view: 'members', entityId: user.id,
-      });
-      return auth.createSession(db, user.id);
+      // עם הזמנה ממתינה: חברות בכל בית שהוזמן אליו. בלי הזמנה: בית
+      // חדש משלו כ-owner, ריק מנתוני אחרים.
+      const { joined, created } = households.ensureUserHousehold(db, user);
+      const active = joined[0] || (created && created.id) ||
+        households.defaultHouseholdId(db, user);
+      user.activeHouseholdId = active;
+      user.role = households.roleInHousehold(db, user.id, active) || user.role;
+      for (const householdId of [...joined, ...(created ? [created.id] : [])]) {
+        const role = households.roleInHousehold(db, user.id, householdId);
+        notifications.recordActivity(db, {
+          householdId,
+          eventKey: `member-joined:${householdId}:${user.id}`, kind: 'member', severity: 'low',
+          title: 'חבר בית חדש הצטרף',
+          message: `${user.name} נרשם למערכת בתפקיד ${auth.ROLE_LABELS[role] || role}`,
+          view: 'members', entityId: user.id,
+        });
+      }
+      return { token: auth.createSession(db, user.id), activeHouseholdId: active };
     });
-    return sendJson(res, 201, { user: auth.publicUser(user), token }, {
+    return sendJson(res, 201, { ...authPayload(db, user, activeHouseholdId), token }, {
       'Set-Cookie': auth.sessionCookie(token, { secure }),
     });
   }
@@ -317,10 +404,17 @@ async function handleAuth(req, res, store, parts, options) {
       return sendError(res, 401, 'אימייל או סיסמה שגויים');
     }
     loginFailures.delete(key);
-    const token = auth.createSession(db, user.id);
-    store.save();
+    const { token, activeHouseholdId } = store.transaction(() => {
+      // הזמנות ממתינות למשתמש קיים מתממשות בכניסה (ובדרך כלל כבר
+      // מומשו מיד עם ההזמנה); בלי אף בית נוצר בית אישי.
+      households.ensureUserHousehold(db, user);
+      const active = households.defaultHouseholdId(db, user);
+      user.activeHouseholdId = active;
+      user.role = households.roleInHousehold(db, user.id, active) || user.role;
+      return { token: auth.createSession(db, user.id), activeHouseholdId: active };
+    });
     // token בגוף התשובה ללקוחות API (אנדרואיד); הדפדפן משתמש ב-cookie.
-    return sendJson(res, 200, { user: auth.publicUser(user), token }, {
+    return sendJson(res, 200, { ...authPayload(db, user, activeHouseholdId), token }, {
       'Set-Cookie': auth.sessionCookie(token, { secure }),
     });
   }
@@ -328,7 +422,9 @@ async function handleAuth(req, res, store, parts, options) {
   if (action === 'me' && req.method === 'GET') {
     const user = auth.userFromRequest(db, req);
     if (!user) return sendError(res, 401, 'יש להתחבר כדי להמשיך');
-    return sendJson(res, 200, { user: auth.publicUser(user) });
+    const ctx = resolveHouseholdContext(store, req, url, user);
+    if (ctx.error) return sendError(res, ctx.error.status, ctx.error.message);
+    return sendJson(res, 200, authPayload(db, user, ctx.householdId));
   }
 
   if (action === 'logout' && req.method === 'POST') {
@@ -346,7 +442,8 @@ async function handleAuth(req, res, store, parts, options) {
 
 /** התפקיד המינימלי הנדרש לבקשה, לפי מודל ההרשאות. */
 function requiredRole(req, parts) {
-  if (parts[1] === 'notifications') return 'viewer'; // התראות אישיות: כל משתמש מחובר
+  if (parts[1] === 'notifications') return 'viewer'; // התראות הבית הפעיל: כל חבר בית
+  if (parts[1] === 'state') return 'viewer';
   if (parts[1] === 'export') return 'tenant'; // ייצוא דוח: דייר ומעלה
   if (req.method === 'GET') return 'viewer'; // קריאה: כל משתמש מחובר
   if (parts[1] === 'members' || parts[1] === 'seed') return 'owner';
@@ -356,55 +453,118 @@ function requiredRole(req, parts) {
 async function handleApi(req, res, store, url, options) {
   const parts = url.pathname.split('/').filter(Boolean); // ['api', ...]
   const t = today();
+  const db = store.db;
 
   if (parts[1] === 'health' && req.method === 'GET') {
     return sendJson(res, 200, { status: 'ok', app: 'HomeFix', date: t });
   }
   if (parts[1] === 'auth') {
-    return handleAuth(req, res, store, parts, options);
+    return handleAuth(req, res, store, parts, options, url);
   }
-  // כל שאר ה־API מוגן: בלי session תקין 401, בלי הרשאה מספקת 403.
-  const currentUser = auth.userFromRequest(store.db, req);
+  // כל שאר ה־API מוגן: בלי session תקין 401.
+  const currentUser = auth.userFromRequest(db, req);
   if (!currentUser) return sendError(res, 401, 'יש להתחבר כדי להמשיך');
-  if (!auth.hasRole(currentUser, requiredRole(req, parts))) {
+
+  // בתי המשתמש: רשימה ויצירת בית נוסף (כל משתמש מחובר יכול ליצור
+  // בית משלו ולהיות owner שלו, בלי קשר לתפקידו בבתים אחרים).
+  if (parts[1] === 'households' && !parts[2]) {
+    if (req.method === 'GET') {
+      // רשימת הבתים עצמה לא ביתית: מתעלמים מכותרת בית (גם ישנה/זרה)
+      // כדי שלקוח יוכל להתאושש ולבחור בית תקף. מחזיר רק בתי המשתמש.
+      const ctx = resolveHouseholdContext(store, req, null, currentUser, { ignoreRequested: true });
+      if (ctx.error) return sendError(res, ctx.error.status, ctx.error.message);
+      return sendJson(res, 200, authPayload(db, currentUser, ctx.householdId));
+    }
+    if (req.method === 'POST') {
+      const body = await readBody(req);
+      const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
+      if (!name) {
+        return sendError(res, 400, 'הנתונים אינם תקינים', [
+          { field: 'name', message: 'השדה "שם הבית" הוא חובה' },
+        ]);
+      }
+      const household = store.transaction(() => {
+        households.acceptInvitations(db, currentUser);
+        const created = households.createHousehold(db, { name, owner: currentUser });
+        currentUser.activeHouseholdId = created.id;
+        currentUser.role = 'owner';
+        notifications.recordActivity(db, {
+          householdId: created.id,
+          eventKey: `household-created:${created.id}`, kind: 'member', severity: 'low',
+          title: 'בית חדש נוצר',
+          message: `${currentUser.name} יצר את הבית "${created.name}"`,
+          view: 'members', entityId: created.id,
+        });
+        return created;
+      });
+      return sendJson(res, 201, {
+        household: { id: household.id, name: household.name, role: 'owner' },
+        ...authPayload(db, currentUser, household.id),
+      });
+    }
+    return sendError(res, 405, 'השיטה אינה נתמכת בנתיב זה');
+  }
+
+  // מכאן כל בקשה היא ביתית: מאמתים חברות בבית הפעיל ובודקים תפקיד
+  // באותו בית. בית זר -> 404 גנרי בלי דליפת מידע.
+  const ctx = resolveHouseholdContext(store, req, url, currentUser);
+  if (ctx.error) return sendError(res, ctx.error.status, ctx.error.message);
+  const householdId = ctx.householdId;
+  if (!auth.hasRole(ctx.role, requiredRole(req, parts))) {
     return sendError(res, 403, 'אין לך הרשאה לבצע פעולה זו');
   }
+  const view = households.scopedView(db, householdId);
+
+  if (parts[1] === 'state' && req.method === 'GET') {
+    return sendJson(res, 200, {
+      ...authPayload(db, currentUser, householdId),
+      household: { id: ctx.household.id, name: ctx.household.name, role: ctx.role },
+      dashboard: dashboard(store, householdId),
+      devices: view.devices.map((d) => enrich('devices', d, t)),
+      tasks: view.tasks.map((task) => enrich('tasks', task, t)),
+      incidents: view.incidents,
+      guides: view.guides,
+      members: view.members,
+      history: [...view.history].sort((a, b) => String(b.date).localeCompare(String(a.date))),
+    });
+  }
   if (parts[1] === 'dashboard' && req.method === 'GET') {
-    return sendJson(res, 200, dashboard(store));
+    return sendJson(res, 200, dashboard(store, householdId));
   }
   if (parts[1] === 'reminders' && req.method === 'GET') {
-    return sendJson(res, 200, { reminders: logic.buildReminders(store.db, t) });
+    return sendJson(res, 200, { reminders: logic.buildReminders(view, t), householdId });
   }
   if (parts[1] === 'notifications') {
+    // מרכז ההתראות מציג את הבית הפעיל בלבד; העדפות גלובליות למשתמש.
     if (!parts[2] && req.method === 'GET') {
-      return sendJson(res, 200, notifications.listNotifications(store.db, currentUser, t));
+      return sendJson(res, 200, notifications.listNotifications(db, currentUser, t, { householdId }));
     }
     if (parts[2] === 'preferences' && req.method === 'GET') {
-      return sendJson(res, 200, { preferences: notifications.preferencesFor(store.db, currentUser.id) });
+      return sendJson(res, 200, { preferences: notifications.preferencesFor(db, currentUser.id) });
     }
     if (parts[2] === 'preferences' && req.method === 'PUT') {
       const body = await readBody(req);
-      const current = notifications.preferencesFor(store.db, currentUser.id);
+      const current = notifications.preferencesFor(db, currentUser.id);
       const { value, errors } = notifications.validatePreferences(body, current);
       if (errors.length) return sendError(res, 400, 'הנתונים אינם תקינים', errors);
       const saved = store.transaction(() =>
-        notifications.savePreferences(store.db, currentUser.id, value));
+        notifications.savePreferences(db, currentUser.id, value));
       return sendJson(res, 200, { preferences: saved });
     }
     if (parts[2] === 'read-all' && req.method === 'POST') {
       const count = store.transaction(() =>
-        notifications.markAllRead(store.db, currentUser, t));
-      return sendJson(res, 200, { ok: true, marked: count, unreadCount: 0 });
+        notifications.markAllRead(db, currentUser, t, householdId));
+      return sendJson(res, 200, { ok: true, marked: count, unreadCount: 0, householdId });
     }
     if (parts[2] && parts[3] === 'read' && req.method === 'POST') {
       const eventKey = decodeURIComponent(parts[2]);
       const known = notifications
-        .listNotifications(store.db, currentUser, t, { includeDisabled: true })
+        .listNotifications(db, currentUser, t, { includeDisabled: true, householdId })
         .notifications.some((n) => n.id === eventKey);
       if (!known) return sendError(res, 404, 'ההתראה לא נמצאה');
-      store.transaction(() => notifications.markRead(store.db, currentUser.id, eventKey));
-      const after = notifications.listNotifications(store.db, currentUser, t);
-      return sendJson(res, 200, { ok: true, unreadCount: after.unreadCount });
+      store.transaction(() => notifications.markRead(db, currentUser.id, eventKey));
+      const after = notifications.listNotifications(db, currentUser, t, { householdId });
+      return sendJson(res, 200, { ok: true, unreadCount: after.unreadCount, householdId });
     }
     return sendError(res, 404, 'הנתיב לא נמצא');
   }
@@ -413,33 +573,50 @@ async function handleApi(req, res, store, url, options) {
       'Content-Type': 'text/csv; charset=utf-8',
       'Content-Disposition': 'attachment; filename="homefix-report.csv"',
     });
-    return res.end(buildCsvReport(store));
+    return res.end(buildCsvReport(store, householdId));
   }
   if (parts[1] === 'export' && parts[2] === 'report.html' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    return res.end(buildHtmlReport(store));
+    return res.end(buildHtmlReport(store, householdId));
   }
   if (parts[1] === 'history' && req.method === 'GET') {
-    const history = [...store.list('history')].sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    return sendJson(res, 200, { history });
+    const history = [...view.history].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    return sendJson(res, 200, { history, householdId });
   }
   if (parts[1] === 'seed' && parts[2] === 'reset' && req.method === 'POST') {
-    store.seed();
-    return sendJson(res, 200, { ok: true, message: 'הנתונים אופסו לנתוני הדוגמה' });
+    // איפוס הבית הפעיל בלבד לנתוני הדוגמה; בתים אחרים לא נוגעים.
+    store.resetHousehold(householdId);
+    store.transaction(() => {
+      notifications.recordActivity(db, {
+        householdId,
+        eventKey: `household-reset:${householdId}:${Date.now()}`, kind: 'member', severity: 'low',
+        title: 'הבית אופס לנתוני הדוגמה',
+        message: `${currentUser.name} איפס את הבית "${ctx.household.name}" לנתוני הדוגמה`,
+        view: 'dashboard', entityId: householdId,
+      });
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      message: 'הבית אופס לנתוני הדוגמה',
+      ...authPayload(db, currentUser, householdId),
+    });
   }
 
   const collection = parts[1];
   const config = COLLECTION_CONFIG[collection];
   if (!config) return sendError(res, 404, 'הנתיב לא נמצא');
+  const scopedItems = view[collection] || [];
+  const scopedDeviceIds = view.devices.map((d) => d.id);
 
-  // פעולות מיוחדות על מטלות
+  // פעולות מיוחדות על מטלות (של הבית הפעיל בלבד)
   if (collection === 'tasks' && parts[2] && parts[3] === 'complete' && req.method === 'POST') {
-    const task = store.get('tasks', parts[2]);
+    const task = scopedItems.find((x) => x.id === decodeURIComponent(parts[2]));
     if (!task) return sendError(res, 404, 'המטלה לא נמצאה');
     const updated = store.transaction(() => {
       const done = store.update('tasks', task.id, logic.completeTask(task, t));
       store.insert('history', {
         id: crypto.randomUUID(),
+        householdId,
         date: t,
         type: 'תחזוקה',
         title: task.title,
@@ -447,8 +624,9 @@ async function handleApi(req, res, store, url, options) {
         cost: 0,
         notes: 'סומן כבוצע',
       });
-      notifications.recordActivity(store.db, {
-        eventKey: `task-completed:${task.id}:${t}`, kind: 'task-completed', severity: 'low',
+      notifications.recordActivity(db, {
+        householdId,
+        eventKey: `task-completed:${householdId}:${task.id}:${t}`, kind: 'task-completed', severity: 'low',
         title: 'טיפול הושלם',
         message: `${currentUser.name} סימן כבוצע: ${task.title}`,
         view: 'tasks', entityId: task.id,
@@ -458,7 +636,7 @@ async function handleApi(req, res, store, url, options) {
     return sendJson(res, 200, enrich('tasks', updated, t));
   }
   if (collection === 'tasks' && parts[2] && parts[3] === 'usage' && req.method === 'POST') {
-    const task = store.get('tasks', parts[2]);
+    const task = scopedItems.find((x) => x.id === decodeURIComponent(parts[2]));
     if (!task) return sendError(res, 404, 'המטלה לא נמצאה');
     const body = await readBody(req);
     const amount = Number(body.amount ?? 1);
@@ -473,7 +651,7 @@ async function handleApi(req, res, store, url, options) {
 
   if (!parts[2]) {
     if (req.method === 'GET') {
-      let items = store.list(collection);
+      let items = scopedItems;
       const query = Object.fromEntries(url.searchParams.entries());
       if (collection === 'devices') items = logic.filterDevices(items, query, t);
       if (collection === 'incidents') {
@@ -492,35 +670,48 @@ async function handleApi(req, res, store, url, options) {
       if (collection === 'tasks' && query.status) {
         items = items.filter((task) => logic.taskStatus(task, t).status === query.status);
       }
-      return sendJson(res, 200, { [collection]: items.map((i) => enrich(collection, i, t)) });
+      return sendJson(res, 200, { [collection]: items.map((i) => enrich(collection, i, t)), householdId });
     }
     if (req.method === 'POST') {
       const body = await readBody(req);
-      const { value, errors } = config.validate(body, store);
+      const { value, errors } = config.validate(body, scopedDeviceIds);
       if (errors.length) return sendError(res, 400, 'הנתונים אינם תקינים', errors);
       if (collection === 'members') {
-        const duplicate = store.list('members').some((m) => m.email === value.email);
+        const duplicate = scopedItems.some((m) => m.email === value.email);
         if (duplicate) {
-          return sendError(res, 409, 'חבר בית עם אימייל זה כבר קיים', [
-            { field: 'email', message: 'חבר בית עם אימייל זה כבר קיים' },
+          return sendError(res, 409, 'חבר בית עם אימייל זה כבר קיים בבית זה', [
+            { field: 'email', message: 'חבר בית עם אימייל זה כבר קיים בבית זה' },
           ]);
         }
       }
       const item = store.transaction(() => {
-        const created = store.insert(collection, { id: crypto.randomUUID(), ...value });
+        // householdId נקבע מהבית הפעיל המאומת, לא מגוף הבקשה.
+        const created = store.insert(collection, { id: crypto.randomUUID(), householdId, ...value });
         if (collection === 'members') {
-          // הזמנה/שדרוג של משתמש שכבר רשום מעדכנת מיד את תפקידו.
-          auth.syncUserForMember(store.db, created);
-          notifications.recordActivity(store.db, {
-            eventKey: `member-invited:${created.id}`, kind: 'member', severity: 'low',
-            title: 'חבר בית חדש',
-            message: `${created.name} נוסף לבית בתפקיד ${created.role}`,
+          // הזמנה לבית הנוכחי. משתמש קיים מצטרף מיד בתפקיד שהוזמן;
+          // מי שעדיין לא רשום יקבל את התפקיד כשירשם עם אותו אימייל.
+          const invitedUser = db.users.find((u) => u.email === created.email) || null;
+          if (invitedUser) {
+            households.addMembership(
+              db, invitedUser, householdId,
+              auth.MEMBER_ROLE_TO_ROLE[created.role] || 'viewer'
+            );
+          } else {
+            created.status = 'הוזמן';
+            created.userId = null;
+          }
+          notifications.recordActivity(db, {
+            householdId,
+            eventKey: `member-invited:${householdId}:${created.id}`, kind: 'member', severity: 'low',
+            title: invitedUser ? 'חבר בית הצטרף' : 'חבר בית הוזמן',
+            message: `${created.name} ${invitedUser ? 'הצטרף לבית' : 'הוזמן לבית'} בתפקיד ${created.role}`,
             view: 'members', entityId: created.id,
           });
         }
         if (collection === 'incidents') {
-          notifications.recordActivity(store.db, {
-            eventKey: `incident-new:${created.id}`, kind: 'incident-new', severity: 'medium',
+          notifications.recordActivity(db, {
+            householdId,
+            eventKey: `incident-new:${householdId}:${created.id}`, kind: 'incident-new', severity: 'medium',
             title: 'תקלה חדשה דווחה',
             message: `${currentUser.name} דיווח: ${created.title}`,
             view: 'incidents', entityId: created.id,
@@ -534,32 +725,50 @@ async function handleApi(req, res, store, url, options) {
   }
 
   const id = decodeURIComponent(parts[2]);
-  const existing = store.get(collection, id);
+  // פריט של בית אחר מחזיר 404 בדיוק כמו פריט שלא קיים.
+  const existing = scopedItems.find((x) => x.id === id);
   if (!existing) return sendError(res, 404, 'הפריט לא נמצא');
 
   if (req.method === 'GET') return sendJson(res, 200, enrich(collection, existing, t));
   if (req.method === 'PUT') {
     const body = await readBody(req);
-    const { value, errors } = config.validate({ ...existing, ...body }, store);
+    const { value, errors } = config.validate({ ...existing, ...body }, scopedDeviceIds);
     if (errors.length) return sendError(res, 400, 'הנתונים אינם תקינים', errors);
     if (collection === 'members') {
-      const duplicate = store.list('members').some((m) => m.id !== id && m.email === value.email);
+      const duplicate = scopedItems.some((m) => m.id !== id && m.email === value.email);
       if (duplicate) {
-        return sendError(res, 409, 'חבר בית עם אימייל זה כבר קיים', [
-          { field: 'email', message: 'חבר בית עם אימייל זה כבר קיים' },
+        return sendError(res, 409, 'חבר בית עם אימייל זה כבר קיים בבית זה', [
+          { field: 'email', message: 'חבר בית עם אימייל זה כבר קיים בבית זה' },
         ]);
       }
-      if (auth.wouldRemoveLastOwner(store.db, existing, value.role)) {
-        return sendError(res, 409, 'לא ניתן להוריד את הבעלים האחרון במערכת');
+      const emailChanged = value.email !== existing.email;
+      if (households.wouldRemoveLastOwner(db, existing, emailChanged ? null : value.role)) {
+        return sendError(res, 409, 'לא ניתן להוריד את הבעלים האחרון של בית זה');
       }
     }
     const updated = store.transaction(() => {
-      const changed = store.update(collection, id, value);
+      const changed = store.update(collection, id, { ...value, householdId });
       if (collection === 'members') {
-        auth.syncUserForMember(store.db, changed);
-        if (existing.role !== changed.role) {
-          notifications.recordActivity(store.db, {
-            eventKey: `member-role:${changed.id}:${changed.role}:${Date.now()}`,
+        const oldUser = db.users.find(
+          (u) => u.id === existing.userId || u.email === existing.email
+        ) || null;
+        const newUser = db.users.find((u) => u.email === changed.email) || null;
+        if (oldUser && (!newUser || newUser.id !== oldUser.id)) {
+          households.removeMembership(db, oldUser.id, householdId);
+        }
+        if (newUser) {
+          households.addMembership(
+            db, newUser, householdId,
+            auth.MEMBER_ROLE_TO_ROLE[changed.role] || 'viewer'
+          );
+        } else {
+          changed.status = 'הוזמן';
+          changed.userId = null;
+        }
+        if (existing.role !== changed.role || existing.email !== changed.email) {
+          notifications.recordActivity(db, {
+            householdId,
+            eventKey: `member-role:${householdId}:${changed.id}:${changed.role}:${Date.now()}`,
             kind: 'member', severity: 'low',
             title: 'שינוי תפקיד חבר בית',
             message: `התפקיד של ${changed.name} שונה ל${changed.role}`,
@@ -572,26 +781,32 @@ async function handleApi(req, res, store, url, options) {
     return sendJson(res, 200, enrich(collection, updated, t));
   }
   if (req.method === 'DELETE') {
-    if (collection === 'members' && auth.wouldRemoveLastOwner(store.db, existing, null)) {
-      return sendError(res, 409, 'לא ניתן להסיר את הבעלים האחרון במערכת');
+    if (collection === 'members' && households.wouldRemoveLastOwner(db, existing, null)) {
+      return sendError(res, 409, 'לא ניתן להסיר את הבעלים האחרון של בית זה');
     }
     store.transaction(() => {
       store.remove(collection, id);
       if (collection === 'members') {
-        const linked = store.db.users.find((u) => u.email === existing.email);
-        if (linked) linked.role = 'viewer';
+        const linked = db.users.find(
+          (u) => u.id === existing.userId || u.email === existing.email
+        );
+        if (linked) households.removeMembership(db, linked.id, householdId);
+        notifications.recordActivity(db, {
+          householdId,
+          eventKey: `member-removed:${householdId}:${existing.id}:${Date.now()}`,
+          kind: 'member', severity: 'low',
+          title: 'חבר בית הוסר',
+          message: `${existing.name} הוסר מהבית`,
+          view: 'members', entityId: existing.id,
+        });
       }
-      // ניתוק קשרים: מטלות/תקלות/היסטוריה של מכשיר שנמחק נשארות בלי מכשיר
-      // (גם מפתח זר ON DELETE SET NULL במסד אוכף זאת).
+      // ניתוק קשרים בתוך הבית: מטלות/תקלות/היסטוריה של מכשיר שנמחק
+      // נשארות בלי מכשיר (גם ON DELETE SET NULL במסד אוכף זאת).
       if (collection === 'devices') {
-        for (const task of store.list('tasks')) {
-          if (task.deviceId === id) store.update('tasks', task.id, { deviceId: null });
-        }
-        for (const inc of store.list('incidents')) {
-          if (inc.deviceId === id) store.update('incidents', inc.id, { deviceId: null });
-        }
-        for (const h of store.list('history')) {
-          if (h.deviceId === id) store.update('history', h.id, { deviceId: null });
+        for (const c of ['tasks', 'incidents', 'history']) {
+          for (const item of view[c]) {
+            if (item.deviceId === id) store.update(c, item.id, { deviceId: null });
+          }
         }
       }
     });

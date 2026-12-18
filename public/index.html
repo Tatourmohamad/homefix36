@@ -26,6 +26,11 @@
       </div>
     </div>
     <div class="topbar-actions">
+      <div class="household-switcher hidden" id="household-switcher">
+        <span class="household-label" id="household-name" title="הבית הפעיל"></span>
+        <select id="household-select" class="household-select hidden" aria-label="בחירת בית פעיל"></select>
+        <button class="btn btn-ghost" id="household-create-btn" type="button">+ בית חדש</button>
+      </div>
       <span class="user-chip hidden" id="user-chip"></span>
       <button class="btn btn-ghost bell-btn hidden" id="notifications-btn" type="button" aria-label="התראות">
         <span aria-hidden="true">🔔</span>
@@ -51,7 +56,10 @@
   <section id="notifications-panel" class="notifications-panel hidden" aria-label="מרכז התראות">
     <div class="notifications-card">
       <div class="notifications-head">
-        <h2>עדכונים והתראות</h2>
+        <div>
+          <h2>עדכונים והתראות</h2>
+          <p class="notifications-household" id="notifications-household"></p>
+        </div>
         <button class="icon-btn" id="notifications-close" type="button" aria-label="סגירת ההתראות">✕</button>
       </div>
       <div class="notifications-actions">

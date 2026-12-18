@@ -43,7 +43,15 @@ body {
 }
 .brand h1 { margin: 0; font-size: 26px; }
 .brand p { margin: 2px 0 0; opacity: 0.9; font-size: 14px; }
-.topbar-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+.topbar-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.household-switcher { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.household-switcher.hidden { display: none; }
+.household-label { font-weight: 700; background: rgba(255,255,255,0.18); padding: 6px 12px; border-radius: 999px; }
+.household-select {
+  padding: 7px 10px; border-radius: 9px; border: 1px solid rgba(255,255,255,0.55);
+  background: rgba(255,255,255,0.95); color: var(--ink); font-size: 14px; max-width: 220px;
+}
+.notifications-household { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
 
 .tabs {
   display: flex;

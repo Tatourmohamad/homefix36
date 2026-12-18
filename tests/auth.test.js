@@ -30,12 +30,13 @@ test.after(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function req(method, urlPath, body, cookie) {
+async function req(method, urlPath, body, cookie, extraHeaders) {
   const res = await fetch(base + urlPath, {
     method,
     headers: {
       'Content-Type': 'application/json',
       ...(cookie ? { Cookie: cookie } : {}),
+      ...(extraHeaders || {}),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -87,23 +88,53 @@ test('סיסמה שגויה ואימייל לא קיים מחזירים אותה
   assert.equal(wrong.json.error.message, ghost.json.error.message);
 });
 
-test('הרשמה רגילה מקבלת viewer: קריאה כן, כתיבה וייצוא 403', async () => {
+test('הרשמה ללא הזמנה: בית עצמאי משלו כ-owner, בלי גישה לבית ההדגמה', async () => {
   const reg = await req('POST', '/api/auth/register', {
-    name: 'צופה חדש', email: 'viewer@example.com', password: 'Viewer123!',
+    name: 'משתמש חדש', email: 'viewer@example.com', password: 'Viewer123!',
   });
   assert.equal(reg.status, 201);
-  assert.equal(reg.json.user.role, 'viewer');
+  // לא עוד viewer בבית המשותף: בית חדש משלו והוא owner שלו.
+  assert.equal(reg.json.user.role, 'owner');
+  assert.equal(reg.json.households.length, 1);
+  assert.equal(reg.json.households[0].name, 'הבית של משתמש חדש');
+  assert.equal(reg.json.households[0].role, 'owner');
+  assert.equal(reg.json.activeHouseholdId, reg.json.households[0].id);
   const cookie = reg.cookie;
   assert.ok(cookie, 'הרשמה מחברת אוטומטית');
 
-  assert.equal((await req('GET', '/api/dashboard', undefined, cookie)).status, 200);
-  assert.equal((await req('GET', '/api/devices', undefined, cookie)).status, 200);
-  const write = await req('POST', '/api/devices', { name: 'מזגן', type: 'מזגן' }, cookie);
-  assert.equal(write.status, 403);
-  assert.equal((await req('DELETE', '/api/devices/dev-ac', undefined, cookie)).status, 403);
-  assert.equal((await req('POST', '/api/tasks/task-ac-filter/complete', {}, cookie)).status, 403);
-  assert.equal((await req('GET', '/api/export/report.csv', undefined, cookie)).status, 403);
-  assert.equal((await req('POST', '/api/members', { name: 'x', email: 'x@example.com' }, cookie)).status, 403);
+  const state = await req('GET', '/api/state', undefined, cookie);
+  assert.equal(state.status, 200);
+  assert.deepEqual(state.json.devices, [], 'הבית החדש ריק ממכשירי בית ההדגמה');
+  assert.equal(state.json.dashboard.counts.devices, 0);
+  assert.ok(state.json.guides.length > 0, 'מדריכי ברירת מחדל בלבד');
+  assert.deepEqual(state.json.members.map((m) => m.email), ['viewer@example.com']);
+
+  // כתיבה וייצוא בבית שלו עובדים, ולא כוללים נתוני הדגמה.
+  const write = await req('POST', '/api/devices', { name: 'מזגן שלי', type: 'מזגן' }, cookie);
+  assert.equal(write.status, 201);
+  assert.equal(write.json.householdId, reg.json.activeHouseholdId);
+  const csv = await req('GET', '/api/export/report.csv', undefined, cookie);
+  assert.equal(csv.status, 200);
+  assert.ok(csv.text.includes('מזגן שלי'));
+  assert.ok(!csv.text.includes('מזגן סלון'), 'ייצוא לא כולל מכשיר מבית ההדגמה');
+
+  // גישה לבית ההדגמה (שאינו חבר בו): 404 גנרי בלי שם הבית.
+  const foreign = { 'X-HomeFix-Household-Id': 'household-demo' };
+  for (const [method, urlPath, body] of [
+    ['GET', '/api/state', undefined],
+    ['GET', '/api/devices', undefined],
+    ['GET', '/api/export/report.csv', undefined],
+    ['POST', '/api/devices', { name: 'x', type: 'אחר' }],
+    ['POST', '/api/members', { name: 'x', email: 'x@example.com' }],
+    ['DELETE', '/api/devices/dev-ac', undefined],
+  ]) {
+    const r = await req(method, urlPath, body, cookie, foreign);
+    assert.equal(r.status, 404, `${method} ${urlPath} לבית זר`);
+    assert.ok(!r.text.includes('בית ההדגמה'), 'אין דליפת שם הבית הזר');
+    assert.ok(!r.text.includes('מזגן סלון'), 'אין דליפת נתוני הבית הזר');
+  }
+  // גם פריט של בית אחר בלי כותרת בית: 404 כמו פריט שלא קיים.
+  assert.equal((await req('GET', '/api/devices/dev-ac', undefined, cookie)).status, 404);
 });
 
 test('הרשמה עם אימייל כפול מחזירה 409, וסיסמה קצרה 400', async () => {
@@ -135,18 +166,39 @@ test('מוזמן מראש מקבל את התפקיד שהוזמן (דייר מה
   assert.equal((await req('POST', '/api/seed/reset', {}, cookie)).status, 403);
 });
 
-test('owner משדרג viewer דרך ניהול חברי בית, והתפקיד מתעדכן מיד', async () => {
+test('owner משדרג viewer מוזמן דרך ניהול חברי בית, והתפקיד מתעדכן מיד', async () => {
   const owner = await login('owner@homefix.local', 'HomeFix123!');
+  // viewer נוצר רק מהזמנה כצופה לבית מסוים.
+  const invite = await req('POST', '/api/members', {
+    name: 'צופה מוזמן', email: 'upgrade@example.com', role: 'צופה',
+  }, owner.cookie);
+  assert.equal(invite.status, 201);
+  const reg = await req('POST', '/api/auth/register', {
+    name: 'צופה מוזמן', email: 'upgrade@example.com', password: 'Upgrade123!',
+  });
+  assert.equal(reg.status, 201);
+  assert.equal(reg.json.user.role, 'viewer');
+  assert.deepEqual(reg.json.households.map((h) => h.id), ['household-demo']);
+  // צופה בבית ההדגמה: קריאה כן, כתיבה/ייצוא/ניהול חברים/איפוס לא.
+  assert.equal((await req('GET', '/api/devices', undefined, reg.cookie)).status, 200);
+  assert.equal((await req('POST', '/api/devices', { name: 'x', type: 'אחר' }, reg.cookie)).status, 403);
+  assert.equal((await req('DELETE', '/api/devices/dev-ac', undefined, reg.cookie)).status, 403);
+  assert.equal((await req('GET', '/api/export/report.csv', undefined, reg.cookie)).status, 403);
+  assert.equal((await req('POST', '/api/members', { name: 'x', email: 'x2@example.com' }, reg.cookie)).status, 403);
+  assert.equal((await req('POST', '/api/seed/reset', {}, reg.cookie)).status, 403);
+
   const members = await req('GET', '/api/members', undefined, owner.cookie);
-  const viewerMember = members.json.members.find((m) => m.email === 'viewer@example.com');
-  assert.ok(viewerMember, 'נרשם חדש מופיע כחבר בית');
+  const viewerMember = members.json.members.find((m) => m.email === 'upgrade@example.com');
+  assert.ok(viewerMember, 'המוזמן מופיע כחבר בית בבית ההדגמה');
   assert.equal(viewerMember.role, 'צופה');
   assert.equal(viewerMember.status, 'פעיל');
+  // הנרשם בלי הזמנה מהבדיקה הקודמת לא מופיע בבית ההדגמה.
+  assert.ok(!members.json.members.some((m) => m.email === 'viewer@example.com'));
 
   const upgraded = await req('PUT', `/api/members/${viewerMember.id}`, { role: 'דייר' }, owner.cookie);
   assert.equal(upgraded.status, 200);
 
-  const viewer = await login('viewer@example.com', 'Viewer123!');
+  const viewer = await login('upgrade@example.com', 'Upgrade123!');
   assert.equal(viewer.json.user.role, 'tenant');
   const created = await req('POST', '/api/devices', { name: 'תנור', type: 'תנור' }, viewer.cookie);
   assert.equal(created.status, 201);
@@ -178,13 +230,14 @@ test('לא ניתן להוריד או להסיר את ה־owner האחרון', a
   assert.equal(remove.status, 409);
 });
 
-test('המשתמש הראשון במערכת ריקה הופך ל־owner', async () => {
+test('תפקיד ראשוני: מוזמן מקבל את התפקיד שהוזמן, אחר הופך ל-owner של בית משלו', async () => {
   const auth = require('../src/auth');
   const db = { users: [], members: [] };
   assert.equal(auth.roleForRegistration(db, 'first@example.com'), 'owner');
   db.users.push({ email: 'a@example.com', role: 'owner' });
-  assert.equal(auth.roleForRegistration(db, 'second@example.com'), 'viewer');
-  db.members.push({ email: 'invited@example.com', role: 'דייר' });
+  // בלי הזמנה: owner של בית חדש משלו, לא viewer בבית של אחר.
+  assert.equal(auth.roleForRegistration(db, 'second@example.com'), 'owner');
+  db.members.push({ email: 'invited@example.com', role: 'דייר', householdId: 'h1' });
   assert.equal(auth.roleForRegistration(db, 'invited@example.com'), 'tenant');
 });
 
@@ -213,6 +266,13 @@ test('מיגרציה: db.json ישן בלי משתמשים מיובא ל-SQLite,
   assert.ok(migrated.db.members.some((m) => m.email === 'old@example.com'));
   const demo = migrated.db.users.find((u) => u.email === 'owner@homefix.local');
   assert.ok(demo && demo.role === 'owner');
+  assert.equal(migrated.db.households.length, 1, 'בית ברירת מחדל אחד לנתונים הישנים');
+  assert.equal(migrated.db.devices[0].householdId, migrated.db.households[0].id);
+  assert.ok(migrated.db.memberships.some(
+    (m) => m.userId === demo.id && m.householdId === migrated.db.households[0].id && m.role === 'owner'));
+  assert.ok(migrated.db.members.some(
+    (m) => m.email === 'old@example.com' && m.status === 'הוזמן' &&
+      m.householdId === migrated.db.households[0].id), 'הזמנה ממתינה נשמרה בבית ברירת המחדל');
   assert.ok(Array.isArray(migrated.db.sessions));
   assert.ok(fs.existsSync(path.join(dir, 'homefix.db')), 'נוצר מסד SQLite');
   assert.ok(fs.existsSync(file + '.bak'), 'ה-JSON הישן גובה');
