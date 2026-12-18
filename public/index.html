@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>HomeFix – ניהול תחזוקת הבית</title>
+  <meta name="description" content="ניהול תחזוקת הבית ומניעת תקלות: מכשירים, אחריות, תחזוקה מונעת, תזכורות ויומן תקלות.">
+  <!-- PWA: התקנה כאפליקציה בטלפון -->
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0a5f67">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="HomeFix">
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">⌂</span>
+      <div>
+        <h1>HomeFix</h1>
+        <p>ניהול תחזוקת הבית ומניעת תקלות</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="user-chip hidden" id="user-chip"></span>
+      <button class="btn btn-ghost bell-btn hidden" id="notifications-btn" type="button" aria-label="התראות">
+        <span aria-hidden="true">🔔</span>
+        <span class="bell-badge hidden" id="notifications-badge">0</span>
+      </button>
+      <button class="btn btn-ghost hidden" id="install-app-btn" type="button">התקן אפליקציה</button>
+      <a class="btn btn-ghost export-link hidden" href="/api/export/report.csv">ייצוא CSV</a>
+      <a class="btn btn-ghost export-link hidden" href="/api/export/report.html" target="_blank" rel="noopener">דוח להדפסה</a>
+      <button class="btn btn-ghost hidden" id="server-settings-btn" type="button">שרת</button>
+      <button class="btn btn-ghost hidden" id="logout-btn" type="button">יציאה</button>
+    </div>
+  </header>
+
+  <div id="install-help" class="install-help hidden" role="note">
+    <strong>התקנת HomeFix בטלפון:</strong>
+    באנדרואיד (Chrome): תפריט ⋮ ← "התקן אפליקציה" או "הוסף למסך הבית".
+    ב־iPhone (Safari): כפתור השיתוף ← "הוסף למסך הבית".
+    שימו לב: התקנה מלאה דורשת חיבור מאובטח (HTTPS או localhost); בגלישה מהטלפון דרך רשת הבית (HTTP) אפשר להשתמש באתר, וההתקנה המלאה תתאפשר לאחר פריסה ל־HTTPS.
+    <button class="icon-btn" id="install-help-close" type="button" aria-label="סגירת ההנחיה">✕</button>
+  </div>
+
+
+  <section id="notifications-panel" class="notifications-panel hidden" aria-label="מרכז התראות">
+    <div class="notifications-card">
+      <div class="notifications-head">
+        <h2>עדכונים והתראות</h2>
+        <button class="icon-btn" id="notifications-close" type="button" aria-label="סגירת ההתראות">✕</button>
+      </div>
+      <div class="notifications-actions">
+        <button class="btn btn-small" id="notifications-read-all" type="button">סמן הכול כנקרא</button>
+        <button class="btn btn-small" id="notifications-browser-btn" type="button">אפשר התראות בדפדפן</button>
+      </div>
+      <p class="notifications-status" id="notifications-status"></p>
+      <div id="notifications-list" class="notifications-list"></div>
+      <details class="notifications-settings">
+        <summary>הגדרות התראות</summary>
+        <label class="check-field">
+          <input type="checkbox" id="notif-enabled" checked>
+          התראות פעילות
+        </label>
+        <div class="field">
+          <label for="notif-task-days">התראה על מטלה מתקרבת (ימים מראש)</label>
+          <input id="notif-task-days" type="number" min="0" max="60" step="1" value="7">
+        </div>
+        <div class="field">
+          <label for="notif-warranty-days">התראה על אחריות שעומדת לפוג (ימים מראש)</label>
+          <input id="notif-warranty-days" type="number" min="0" max="365" step="1" value="30">
+        </div>
+        <button class="btn btn-primary" id="notifications-save-prefs" type="button">שמירת הגדרות</button>
+        <p class="notifications-note">התראות דפדפן מוצגות כשהאפליקציה פתוחה או חוזרים אליה. התראות כשהדפדפן סגור לגמרי דורשות Web Push ושרת HTTPS פרוס.</p>
+      </details>
+    </div>
+  </section>
+
+  <section id="server-settings-panel" class="server-settings hidden" aria-label="הגדרות שרת">
+    <div class="server-settings-card">
+      <h2>מצב שרת</h2>
+      <p class="server-settings-note">במצב מקומי הנתונים נשמרים בטלפון בלבד. במצב שרת מרוחק האפליקציה מתחברת לאותו backend כמו האתר, עם אותם חשבונות ונתונים.</p>
+      <div class="field">
+        <label for="server-mode">מצב עבודה</label>
+        <select id="server-mode">
+          <option value="local">מקומי בטלפון</option>
+          <option value="remote">שרת מרוחק (HTTPS)</option>
+        </select>
+      </div>
+      <div class="field hidden" id="server-url-field">
+        <label for="server-url">כתובת השרת</label>
+        <input id="server-url" type="url" dir="ltr" placeholder="https://homefix.example.com" autocomplete="url">
+      </div>
+      <p id="server-error" class="form-error hidden"></p>
+      <p id="server-status" class="server-status"></p>
+      <div class="server-settings-actions">
+        <button class="btn btn-primary" id="server-save" type="button">שמירה ומעבר למסך כניסה</button>
+        <button class="btn btn-ghost" id="server-close" type="button">סגירה</button>
+      </div>
+    </div>
+  </section>
+
+  <section id="auth-screen" class="auth-screen hidden" aria-label="כניסה למערכת">
+    <div class="auth-card">
+      <div class="auth-brand"><span class="brand-mark" aria-hidden="true">⌂</span>
+        <div><h2>ברוכים הבאים ל־HomeFix</h2><p>התחברו כדי לנהל את תחזוקת הבית</p></div>
+      </div>
+      <div class="auth-tabs" role="tablist">
+        <button class="auth-tab active" id="auth-tab-login" type="button">כניסה</button>
+        <button class="auth-tab" id="auth-tab-register" type="button">הרשמה</button>
+      </div>
+      <form id="auth-form" novalidate>
+        <div class="field hidden" id="auth-name-field">
+          <label for="auth-name">שם מלא</label>
+          <input id="auth-name" name="name" type="text" autocomplete="name">
+        </div>
+        <div class="field">
+          <label for="auth-email">אימייל</label>
+          <input id="auth-email" name="email" type="email" dir="ltr" autocomplete="email" required>
+        </div>
+        <div class="field">
+          <label for="auth-password">סיסמה</label>
+          <input id="auth-password" name="password" type="password" dir="ltr" autocomplete="current-password" required>
+        </div>
+        <div class="field hidden" id="auth-confirm-field">
+          <label for="auth-confirm">אימות סיסמה</label>
+          <input id="auth-confirm" name="confirm" type="password" dir="ltr" autocomplete="new-password">
+        </div>
+        <p id="auth-error" class="form-error hidden"></p>
+        <button class="btn btn-primary auth-submit" id="auth-submit" type="submit">כניסה</button>
+      </form>
+      <div class="auth-demo">
+        <p>לבדיקה מהירה אפשר להיכנס עם חשבון ההדגמה (בעלים):<br>
+        <span dir="ltr">owner@homefix.local</span> · <span dir="ltr">HomeFix123!</span></p>
+        <button class="btn btn-small" id="auth-demo-fill" type="button">מילוי חשבון הדגמה</button>
+        <button class="btn btn-small hidden" id="auth-server-btn" type="button">הגדרות שרת</button>
+      </div>
+    </div>
+  </section>
+
+  <nav class="tabs hidden" id="main-nav" aria-label="ניווט ראשי">
+    <button class="tab active" data-view="dashboard">לוח בקרה</button>
+    <button class="tab" data-view="devices">מכשירים</button>
+    <button class="tab" data-view="tasks">תחזוקה מונעת</button>
+    <button class="tab" data-view="incidents">תקלות ותיקונים</button>
+    <button class="tab" data-view="guides">מדריכים ופתרון תקלות</button>
+    <button class="tab" data-view="members">חברי בית</button>
+  </nav>
+
+  <main id="app" class="container">
+    <p class="loading">טוען נתונים…</p>
+  </main>
+
+  <footer class="footer">
+    <p>HomeFix · Project 36 · הנתונים נשמרים במסד SQLite בשרת (data/homefix.db)</p>
+  </footer>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-head">
+        <h2 id="modal-title"></h2>
+        <button id="modal-close" class="icon-btn" aria-label="סגירה">✕</button>
+      </div>
+      <form id="modal-form" novalidate>
+        <div id="modal-fields"></div>
+        <p id="modal-error" class="form-error hidden"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-ghost" id="modal-cancel">ביטול</button>
+          <button type="submit" class="btn btn-primary">שמירה</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

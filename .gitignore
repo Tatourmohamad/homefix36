@@ -1,0 +1,12 @@
+node_modules/
+data/homefix.db
+data/homefix.db-wal
+data/homefix.db-shm
+data/db.json
+data/db.json.bak
+data/db.json.tmp
+.env
+# אייקוני PWA נוצרים אוטומטית (scripts/generate-icons.js) ולא נשמרים במאגר
+public/icons/*.png
+*.log
+.DS_Store

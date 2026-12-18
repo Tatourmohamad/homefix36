@@ -1,0 +1,23 @@
+# HomeFix ב-Render: שירות Docker עם דיסק מתמשך למסד ה-SQLite.
+# שימו לב: דיסק מתמשך ב-Render דורש תוכנית בתשלום (Starter ומעלה).
+# בלי דיסק, מערכת הקבצים זמנית והנתונים יימחקו בכל פריסה מחדש/הפעלה.
+# מדריך מלא: DEPLOY.md
+services:
+  - type: web
+    name: homefix
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: HOMEFIX_DB_FILE
+        value: /data/homefix.db
+      - key: HOMEFIX_TRUST_PROXY
+        value: "1"
+      - key: HOMEFIX_CORS_ORIGINS
+        value: "null"
+    disk:
+      name: homefix-data
+      mountPath: /data
+      sizeGB: 1

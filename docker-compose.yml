@@ -1,0 +1,21 @@
+# הרצה מקומית עם Docker:  docker compose up --build
+# האתר: http://localhost:3000  (חשבון הדגמה: owner@homefix.local / HomeFix123!)
+services:
+  homefix:
+    build: .
+    container_name: homefix
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      HOMEFIX_DB_FILE: /data/homefix.db
+      # מאחורי reverse proxy עם HTTPS הפעילו גם:
+      # HOMEFIX_TRUST_PROXY: "1"
+      # HOMEFIX_CORS_ORIGINS: "null"
+    volumes:
+      - homefix-data:/data
+
+volumes:
+  homefix-data:

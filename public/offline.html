@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0a5f67">
+  <title>HomeFix – אין חיבור</title>
+  <style>
+    body { margin:0; font-family: system-ui, "Segoe UI", Arial, sans-serif; background:#f4f6f8; color:#1c2430;
+           display:grid; place-items:center; min-height:100dvh; padding:24px; box-sizing:border-box; text-align:center; }
+    .box { background:#fff; border:1px solid #dde3ea; border-radius:16px; padding:32px 24px; max-width:420px;
+           box-shadow:0 2px 10px rgba(20,35,55,.08); }
+    .mark { font-size:44px; }
+    h1 { margin:10px 0 6px; font-size:24px; }
+    p { color:#5a6572; line-height:1.6; }
+    button { background:#0e7c86; color:#fff; border:none; border-radius:10px; padding:12px 26px;
+             font-size:16px; font-weight:700; cursor:pointer; min-height:48px; }
+  </style>
+</head>
+<body>
+  <div class="box">
+    <div class="mark" aria-hidden="true">⌂</div>
+    <h1>אין חיבור לשרת</h1>
+    <p>HomeFix לא הצליחה להגיע לשרת. ודאו שהטלפון מחובר לאותה רשת Wi-Fi כמו המחשב שמריץ את השרת, ושהשרת פועל (<span dir="ltr">npm start</span>), ואז נסו שוב.</p>
+    <button onclick="location.reload()">נסו שוב</button>
+  </div>
+</body>
+</html>
